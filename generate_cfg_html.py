@@ -11,6 +11,8 @@ import sys
 from collections import defaultdict, deque
 from pathlib import Path
 
+from pipeline_flow_report import build_pipeline_report_html
+
 
 CLUSTER_RE = re.compile(r'^subgraph "cluster_(.+)" \{$')
 NODE_ID_RE = re.compile(r'^"([^"]+)"$')
@@ -109,6 +111,10 @@ HTML_TEMPLATE = r"""<!doctype html>
       padding: 16px;
     }
 
+    body.analysis-open {
+      overflow: hidden;
+    }
+
     .panel {
       min-height: 0;
       background: linear-gradient(180deg, rgba(255, 250, 243, 0.96), rgba(255, 253, 248, 0.98));
@@ -184,6 +190,13 @@ HTML_TEMPLATE = r"""<!doctype html>
 	      background: rgba(15, 106, 115, 0.14);
 	      border-color: rgba(15, 106, 115, 0.46);
 	      transform: translateY(-1px);
+	    }
+
+	    .toolbar button:disabled,
+	    .fn-tabs button:disabled {
+	      opacity: 0.50;
+	      cursor: not-allowed;
+	      transform: none;
 	    }
 
 	    .search-toggle {
@@ -861,6 +874,60 @@ HTML_TEMPLATE = r"""<!doctype html>
       line-height: 1.5;
     }
 
+    .analysis-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      display: none;
+      padding: 16px;
+      background: rgba(31, 37, 40, 0.32);
+      backdrop-filter: blur(4px);
+    }
+
+    .analysis-overlay.active {
+      display: block;
+    }
+
+    .analysis-overlay-shell {
+      height: 100%;
+      background: linear-gradient(180deg, rgba(255, 250, 243, 0.98), rgba(255, 253, 248, 0.98));
+      border: 1px solid rgba(189, 168, 139, 0.58);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      display: grid;
+      grid-template-rows: auto 1fr;
+    }
+
+    .analysis-overlay-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid rgba(189, 168, 139, 0.50);
+      background: linear-gradient(180deg, rgba(240, 230, 215, 0.92), rgba(255, 250, 243, 0.85));
+    }
+
+    .analysis-overlay-title {
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+
+    .analysis-overlay-meta {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .analysis-overlay-frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: transparent;
+    }
+
     @media (max-width: 1100px) {
       body {
         grid-template-columns: 1fr;
@@ -887,6 +954,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 		        </select>
 		        <label class="search-toggle"><input id="focus-pinned-only" type="checkbox">Pinned Only Path</label>
 		        <button id="find-path-btn" type="button">Find Path</button>
+		        <button id="pipeline-analysis-btn" type="button">Pipeline Analysis</button>
 		        <button id="fit-btn" type="button">Fit Graph</button>
 	        <button id="reset-btn" type="button">Reset View</button>
 	        <button id="zoom-in-btn" type="button">Zoom In</button>
@@ -980,9 +1048,24 @@ HTML_TEMPLATE = r"""<!doctype html>
     </div>
   </aside>
 
+  <div class="analysis-overlay" id="pipeline-analysis-overlay" aria-hidden="true">
+    <div class="analysis-overlay-shell">
+      <div class="analysis-overlay-bar">
+        <div>
+          <div class="analysis-overlay-title">Pipeline Analysis</div>
+          <div class="analysis-overlay-meta">Single-file embedded analysis view for tracked instruction families.</div>
+        </div>
+        <button id="pipeline-analysis-close-btn" type="button">Back To CFG Viewer</button>
+      </div>
+      <iframe id="pipeline-analysis-frame" class="analysis-overlay-frame" title="Pipeline analysis"></iframe>
+    </div>
+  </div>
+
   <script id="cfg-data" type="application/json">__DATA_JSON__</script>
+  <script id="pipeline-analysis-html" type="application/json">__PIPELINE_ANALYSIS_JSON__</script>
   <script>
     const data = JSON.parse(document.getElementById("cfg-data").textContent);
+    const pipelineAnalysisHtml = JSON.parse(document.getElementById("pipeline-analysis-html").textContent);
 
     const NODE_W = 190;
     const NODE_H = 62;
@@ -1004,6 +1087,10 @@ HTML_TEMPLATE = r"""<!doctype html>
 	    const focusModeSelect = document.getElementById("focus-mode-select");
 	    const focusPinnedOnly = document.getElementById("focus-pinned-only");
 	    const findPathBtn = document.getElementById("find-path-btn");
+	    const pipelineAnalysisBtn = document.getElementById("pipeline-analysis-btn");
+	    const pipelineAnalysisOverlay = document.getElementById("pipeline-analysis-overlay");
+	    const pipelineAnalysisCloseBtn = document.getElementById("pipeline-analysis-close-btn");
+	    const pipelineAnalysisFrame = document.getElementById("pipeline-analysis-frame");
 	    const instrSearchBox = document.getElementById("instr-search-box");
 	    const instrSearchSummary = document.getElementById("instr-search-summary");
 	    const instrSearchPins = document.getElementById("instr-search-pins");
@@ -1049,9 +1136,10 @@ HTML_TEMPLATE = r"""<!doctype html>
       dragStartY: 0,
       dragPanX: 0,
       dragPanY: 0,
-      dragging: false,
-      dragMoved: false,
-    };
+	      dragging: false,
+	      dragMoved: false,
+	    };
+	    let pipelineAnalysisLoaded = false;
 
     pageTitle.textContent = data.title;
     pageMeta.innerHTML = [
@@ -1233,10 +1321,10 @@ HTML_TEMPLATE = r"""<!doctype html>
 	      if (/UTCHMMA/.test(code)) {
 	        return "mma";
 	      }
-	      if (/LDTM\.x8/.test(code)) {
+	      if (/\bLDTM\.[A-Za-z0-9_]+\b/.test(code)) {
 	        return "ldtm";
 	      }
-	      if (/STTM\.x8/.test(code)) {
+	      if (/\bSTTM\.[A-Za-z0-9_]+\b/.test(code)) {
 	        return "sttm";
 	      }
 	      if (/UTMALDG\.2D/.test(code)) {
@@ -2358,6 +2446,22 @@ HTML_TEMPLATE = r"""<!doctype html>
 	      resetPathResultsUI();
 	    }
 
+	    function openPipelineAnalysis() {
+	      if (!pipelineAnalysisLoaded) {
+	        pipelineAnalysisFrame.srcdoc = pipelineAnalysisHtml;
+	        pipelineAnalysisLoaded = true;
+	      }
+	      pipelineAnalysisOverlay.classList.add("active");
+	      pipelineAnalysisOverlay.setAttribute("aria-hidden", "false");
+	      document.body.classList.add("analysis-open");
+	    }
+
+	    function closePipelineAnalysis() {
+	      pipelineAnalysisOverlay.classList.remove("active");
+	      pipelineAnalysisOverlay.setAttribute("aria-hidden", "true");
+	      document.body.classList.remove("analysis-open");
+	    }
+
     document.getElementById("fit-btn").addEventListener("click", fitGraph);
     document.getElementById("reset-btn").addEventListener("click", () => {
       state.zoom = 1;
@@ -2378,6 +2482,13 @@ HTML_TEMPLATE = r"""<!doctype html>
 	    document.getElementById("instr-clear-btn").addEventListener("click", clearInstructionSearch);
 	    document.getElementById("instr-pin-btn").addEventListener("click", pinCurrentInstructionSearch);
 	    findPathBtn.addEventListener("click", findPinnedPaths);
+	    pipelineAnalysisBtn.addEventListener("click", openPipelineAnalysis);
+	    pipelineAnalysisCloseBtn.addEventListener("click", closePipelineAnalysis);
+	    pipelineAnalysisOverlay.addEventListener("click", (event) => {
+	      if (event.target === pipelineAnalysisOverlay) {
+	        closePipelineAnalysis();
+	      }
+	    });
 	    pathSwapBtn.addEventListener("click", swapPathEndpoints);
 	    detailTabInspect.addEventListener("click", () => setRightTab("inspect"));
 	    detailTabCode.addEventListener("click", () => setRightTab("code"));
@@ -2463,6 +2574,11 @@ HTML_TEMPLATE = r"""<!doctype html>
     window.addEventListener("resize", () => {
       fitGraph();
     });
+	    window.addEventListener("keydown", (event) => {
+	      if (event.key === "Escape" && pipelineAnalysisOverlay.classList.contains("active")) {
+	        closePipelineAnalysis();
+	      }
+	    });
 
 	    state.selectedNodeId = data.functions[0] ? (data.functions[0].entry_node_id || (data.functions[0].nodes[0] && data.functions[0].nodes[0].id)) : null;
 	    state.pinnedInstructionSearches = loadPinnedSearches();
@@ -2783,10 +2899,15 @@ def run_nvdisasm(
     return completed.stdout
 
 
-def build_html_document(data: dict) -> str:
+def build_html_document(data: dict, pipeline_analysis_html: str) -> str:
     safe_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    safe_pipeline_analysis_json = json.dumps(
+        pipeline_analysis_html, ensure_ascii=False
+    ).replace("</", "<\\/")
     return (
-        HTML_TEMPLATE.replace("__TITLE__", data["title"]).replace("__DATA_JSON__", safe_json)
+        HTML_TEMPLATE.replace("__TITLE__", data["title"])
+        .replace("__DATA_JSON__", safe_json)
+        .replace("__PIPELINE_ANALYSIS_JSON__", safe_pipeline_analysis_json)
     )
 
 
@@ -2855,7 +2976,8 @@ def main() -> int:
         dot_text = run_nvdisasm(input_path, args.nvdisasm, args.function_indices)
         nvdisasm_resolved = Path(args.nvdisasm).expanduser()
         if nvdisasm_resolved.is_absolute():
-            nvdisasm_path = relativize_path(nvdisasm_resolved.resolve(), output_base_dir)
+            resolved_nvdisasm = nvdisasm_resolved.resolve()
+            nvdisasm_path = relativize_path(resolved_nvdisasm, output_base_dir)
         else:
             nvdisasm_path = args.nvdisasm
         if args.save_dot:
@@ -2868,21 +2990,30 @@ def main() -> int:
 
     functions = parse_dot_graph(dot_text)
     title = args.title or f"{input_path.name} CFG"
+    generated_at = subprocess.run(
+        ["date", "+%Y-%m-%d %H:%M:%S %z"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     data = {
         "title": title,
         "source_path": relativize_path(input_path, output_base_dir),
-        "generated_at": subprocess.run(
-            ["date", "+%Y-%m-%d %H:%M:%S %z"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip(),
+        "generated_at": generated_at,
         "nvdisasm_path": nvdisasm_path,
         "functions": functions,
     }
+    pipeline_analysis_html = build_pipeline_report_html(
+        title=title,
+        source_path=relativize_path(input_path, output_base_dir),
+        generated_at=generated_at,
+        nvdisasm_path=nvdisasm_path,
+        viewer_path=None,
+        functions=functions,
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(build_html_document(data), encoding="utf-8")
+    output_path.write_text(build_html_document(data, pipeline_analysis_html), encoding="utf-8")
 
     print(f"wrote {output_path}")
     return 0
